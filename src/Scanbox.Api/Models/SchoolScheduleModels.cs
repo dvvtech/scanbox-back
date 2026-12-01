@@ -1,6 +1,6 @@
 namespace Scanbox.Api.Models;
 
-public sealed record SchoolSubject(int Id, string Name);
+public sealed record SchoolSubject(int Id, string Name, string NameEn);
 
 public sealed record ScheduledLesson(int LessonNumber, int SubjectId);
 

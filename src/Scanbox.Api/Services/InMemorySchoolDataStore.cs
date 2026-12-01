@@ -12,22 +12,22 @@ public sealed class InMemorySchoolDataStore : ISchoolDataStore
 {    
     private readonly IReadOnlyList<SchoolSubject> _subjects =
     [
-        new(1, "Русский язык"),
-        new(2, "Литература"),
-        new(3, "Алгебра"),
-        new(4, "Геометрия"),
-        new(5, "Английский язык"),
-        new(6, "Информатика"),
-        new(7, "История"),
-        new(8, "География"),
-        new(9, "Биология"),
-        new(10, "Физика"),
-        new(11, "Химия"),
-        new(12, "Музыка"),
-        new(13, "Физическая культура"),
-        new(14, "Вероятность и статистика"),
-        new(15, "Право"),
-        new(16, "Экономика")
+        new(1, "Русский язык", "Russian"),
+        new(2, "Литература", "Literature"),
+        new(3, "Алгебра", "Algebra"),
+        new(4, "Геометрия", "Geometry"),
+        new(5, "Английский язык", "English"),
+        new(6, "Информатика", "Computer Science"),
+        new(7, "История", "History"),
+        new(8, "География", "Geography"),
+        new(9, "Биология", "Biology"),
+        new(10, "Физика", "Physics"),
+        new(11, "Химия", "Chemistry"),
+        new(12, "Музыка", "Music"),
+        new(13, "Физическая культура", "Physical Education"),
+        new(14, "Вероятность и статистика", "Probability and Statistics"),
+        new(15, "Право", "Law"),
+        new(16, "Экономика", "Economics")
     ]; 
 
     private readonly IReadOnlyDictionary<string, ClassSchedule> _schedules =

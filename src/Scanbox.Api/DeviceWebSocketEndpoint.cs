@@ -91,7 +91,12 @@ public static class DeviceWebSocketEndpoint
             await peer.SendTextAsync(JsonSerializer.Serialize(new
             {
                 type = "subjects",
-                subjects = subjects.Select(subject => new { id = subject.Id, name = subject.Name })
+                subjects = subjects.Select(subject => new
+                {
+                    id = subject.Id,
+                    name = subject.Name,
+                    names = new { ru = subject.Name, en = subject.NameEn }
+                })
             }), cancellationToken);
             DeviceState? storedDevice = await LoadDeviceStateAsync(deviceStateRepository, mac, cancellationToken);
             bool storedTokenMatches = storedDevice is not null && TokensMatch(storedDevice.PairingCode, token);
