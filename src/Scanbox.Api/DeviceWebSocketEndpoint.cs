@@ -17,6 +17,7 @@ public static class DeviceWebSocketEndpoint
     private static readonly ConcurrentDictionary<string, ConcurrentDictionary<Guid, Peer>> Browsers = new();
     private static readonly ConcurrentDictionary<string, DeviceMappingSnapshot> DeviceMappings = new();
     private static readonly ConcurrentDictionary<string, DeviceClassSnapshot> DeviceClasses = new();
+    private static readonly ConcurrentDictionary<string, DeviceNameSnapshot> DeviceNames = new();
     private static readonly ConcurrentDictionary<string, FailureWindow> PairingFailures = new();
     private static readonly JsonSerializerOptions DeviceCommandJsonOptions = new()
     {
@@ -24,6 +25,7 @@ public static class DeviceWebSocketEndpoint
     };
     private static readonly TimeSpan PairingFailureWindow = TimeSpan.FromMinutes(5);
     private const int MaxPairingFailures = 5;
+    private const int MaxDeviceNameLength = 40;
 
     public static async Task HandleAsync(HttpContext context)
     {
@@ -112,6 +114,15 @@ public static class DeviceWebSocketEndpoint
             }
 
             await peer.SendTextAsync(JsonSerializer.Serialize(new { type = "deviceClass", className }), cancellationToken);
+            string deviceName = string.Empty;
+            if (tokenMatchesDevice
+                && DeviceNames.TryGetValue(mac, out DeviceNameSnapshot? nameSnapshot)
+                && nameSnapshot is not null && TokensMatch(nameSnapshot.Token, token))
+            {
+                deviceName = nameSnapshot.Name;
+            }
+
+            await peer.SendTextAsync(JsonSerializer.Serialize(new { type = "deviceName", name = deviceName }), cancellationToken);
             await SendClassScheduleAsync(peer, schoolData, className, cancellationToken);
             if (tokenMatchesDevice
                 && DeviceMappings.TryGetValue(mac, out DeviceMappingSnapshot? snapshot)
@@ -145,6 +156,11 @@ public static class DeviceWebSocketEndpoint
                     if (hasDeviceClass)
                     {
                         DeviceClasses[mac] = new DeviceClassSnapshot(token, deviceClass);
+                    }
+                    bool hasDeviceName = TryReadDeviceName(message, out string deviceName);
+                    if (hasDeviceName)
+                    {
+                        DeviceNames[mac] = new DeviceNameSnapshot(token, deviceName);
                     }
                     await BroadcastToBrowsersAsync(mac, token, message, cancellationToken);
                     if (tagMappings is not null)
@@ -226,7 +242,8 @@ public static class DeviceWebSocketEndpoint
             bool isMappingDelete = commandType == "deleteTagMapping";
             bool isWifiReset = commandType == "resetWifi";
             bool isClassChange = commandType == "setClass";
-            if (!isScan && !isScheduleScan && !isTagScan && !isMappingConfirm && !isMappingDelete && !isWifiReset && !isClassChange)
+            bool isDeviceNameChange = commandType == "setDeviceName";
+            if (!isScan && !isScheduleScan && !isTagScan && !isMappingConfirm && !isMappingDelete && !isWifiReset && !isClassChange && !isDeviceNameChange)
             {
                 await SendUnsupportedCommandAsync(browser, cancellationToken);
                 return;
@@ -235,6 +252,7 @@ public static class DeviceWebSocketEndpoint
             int subjectId = 0;
             string rfidTag = string.Empty;
             string className = string.Empty;
+            string deviceName = string.Empty;
             if (isClassChange
                 && (!root.TryGetProperty("className", out JsonElement classElement)
                     || classElement.ValueKind != JsonValueKind.String
@@ -248,6 +266,29 @@ public static class DeviceWebSocketEndpoint
                 return;
             }
             if (isClassChange) className = root.GetProperty("className").GetString()!;
+            if (isDeviceNameChange)
+            {
+                if (!root.TryGetProperty("name", out JsonElement nameElement)
+                    || nameElement.ValueKind != JsonValueKind.String)
+                {
+                    await browser.SendTextAsync(JsonSerializer.Serialize(new
+                    {
+                        type = "error",
+                        message = "Введите имя устройства."
+                    }), cancellationToken);
+                    return;
+                }
+                deviceName = (nameElement.GetString() ?? string.Empty).Trim();
+                if (deviceName.Length > MaxDeviceNameLength)
+                {
+                    await browser.SendTextAsync(JsonSerializer.Serialize(new
+                    {
+                        type = "error",
+                        message = "Имя устройства должно быть не длиннее 40 символов."
+                    }), cancellationToken);
+                    return;
+                }
+            }
             if ((isTagScan || isMappingConfirm || isMappingDelete)
                 && (!root.TryGetProperty("subjectId", out JsonElement subjectIdElement)
                     || !subjectIdElement.TryGetInt32(out subjectId)
@@ -321,6 +362,7 @@ public static class DeviceWebSocketEndpoint
                 "deleteTagMapping" => JsonSerializer.Serialize(new { type = "deleteTagMapping", subjectId }),
                 "resetWifi" => JsonSerializer.Serialize(new { type = "resetWifi" }),
                 "setClass" => JsonSerializer.Serialize(new { type = "setClass", className }, DeviceCommandJsonOptions),
+                "setDeviceName" => JsonSerializer.Serialize(new { type = "setDeviceName", name = deviceName }, DeviceCommandJsonOptions),
                 _ => throw new InvalidOperationException("Unsupported command.")
             };
             await device.SendTextAsync(command, cancellationToken);
@@ -349,6 +391,10 @@ public static class DeviceWebSocketEndpoint
             {
                 await browser.SendTextAsync(JsonSerializer.Serialize(new { type = "deviceClassQueued", className }), cancellationToken);
             }
+            else if (isDeviceNameChange)
+            {
+                await browser.SendTextAsync(JsonSerializer.Serialize(new { type = "deviceNameQueued" }), cancellationToken);
+            }
             else
             {
                 await browser.SendTextAsync(JsonSerializer.Serialize(new { type = "tagMappingDeleteQueued", subjectId }), cancellationToken);
@@ -356,7 +402,9 @@ public static class DeviceWebSocketEndpoint
 
             Console.WriteLine(isClassChange
                 ? "[WS] Class change routed to " + mac + ": " + (className.Length == 0 ? "not set" : className) + "."
-                : "[WS] " + commandType + " routed to " + mac + " for subject " + subjectId + ".");
+                : isDeviceNameChange
+                    ? "[WS] Device name change routed to " + mac + ": " + (deviceName.Length == 0 ? "not set" : deviceName) + "."
+                    : "[WS] " + commandType + " routed to " + mac + " for subject " + subjectId + ".");
         }
         catch (JsonException)
         {
@@ -504,6 +552,32 @@ public static class DeviceWebSocketEndpoint
 
     private static bool IsValidSchoolClass(string className) =>
         className.Length == 0 || className is "8А" or "8Б" or "8В";
+
+    private static bool TryReadDeviceName(string message, out string deviceName)
+    {
+        deviceName = string.Empty;
+        try
+        {
+            using JsonDocument document = JsonDocument.Parse(message);
+            JsonElement root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object
+                || !root.TryGetProperty("type", out JsonElement typeElement)
+                || typeElement.ValueKind != JsonValueKind.String
+                || typeElement.GetString() != "deviceName"
+                || !root.TryGetProperty("name", out JsonElement nameElement)
+                || nameElement.ValueKind != JsonValueKind.String)
+            {
+                return false;
+            }
+
+            deviceName = nameElement.GetString() ?? string.Empty;
+            return deviceName.Length <= MaxDeviceNameLength;
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+    }
 
     private static async Task SendClassScheduleAsync(
         Peer browser,
@@ -699,6 +773,7 @@ public static class DeviceWebSocketEndpoint
 
     private sealed record DeviceMappingSnapshot(string Token, string Message);
     private sealed record DeviceClassSnapshot(string Token, string ClassName);
+    private sealed record DeviceNameSnapshot(string Token, string Name);
 
     private sealed class Peer
     {
