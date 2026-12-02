@@ -18,6 +18,8 @@ public static class DeviceWebSocketEndpoint
     private static readonly ConcurrentDictionary<string, DeviceMappingSnapshot> DeviceMappings = new();
     private static readonly ConcurrentDictionary<string, DeviceClassSnapshot> DeviceClasses = new();
     private static readonly ConcurrentDictionary<string, DeviceNameSnapshot> DeviceNames = new();
+    // The scan duration is owned by the device; this is only an in-memory relay cache.
+    private static readonly ConcurrentDictionary<string, DeviceScanDurationSnapshot> DeviceScanDurations = new();
     private static readonly ConcurrentDictionary<string, FailureWindow> PairingFailures = new();
     private static readonly JsonSerializerOptions DeviceCommandJsonOptions = new()
     {
@@ -26,6 +28,9 @@ public static class DeviceWebSocketEndpoint
     private static readonly TimeSpan PairingFailureWindow = TimeSpan.FromMinutes(5);
     private const int MaxPairingFailures = 5;
     private const int MaxDeviceNameLength = 40;
+    private const int DefaultScanDurationSeconds = 5;
+    private const int MinScanDurationSeconds = 3;
+    private const int MaxScanDurationSeconds = 20;
 
     public static async Task HandleAsync(HttpContext context)
     {
@@ -128,6 +133,16 @@ public static class DeviceWebSocketEndpoint
             }
 
             await peer.SendTextAsync(JsonSerializer.Serialize(new { type = "deviceName", name = deviceName }), cancellationToken);
+            int scanDuration = DefaultScanDurationSeconds;
+            if (tokenMatchesDevice
+                && DeviceScanDurations.TryGetValue(mac, out DeviceScanDurationSnapshot? durationSnapshot)
+                && durationSnapshot is not null
+                && TokensMatch(durationSnapshot.Token, token))
+            {
+                scanDuration = durationSnapshot.Seconds;
+            }
+
+            await peer.SendTextAsync(JsonSerializer.Serialize(new { type = "scanDuration", seconds = scanDuration }), cancellationToken);
             await SendClassScheduleAsync(peer, schoolData, className, cancellationToken);
             if (tokenMatchesDevice
                 && DeviceMappings.TryGetValue(mac, out DeviceMappingSnapshot? snapshot)
@@ -166,6 +181,11 @@ public static class DeviceWebSocketEndpoint
                     if (hasDeviceName)
                     {
                         DeviceNames[mac] = new DeviceNameSnapshot(token, deviceName);
+                    }
+                    bool hasScanDuration = TryReadScanDuration(message, out int scanDuration);
+                    if (hasScanDuration)
+                    {
+                        DeviceScanDurations[mac] = new DeviceScanDurationSnapshot(token, scanDuration);
                     }
                     await BroadcastToBrowsersAsync(mac, token, message, cancellationToken);
                     if (tagMappings is not null)
@@ -248,13 +268,15 @@ public static class DeviceWebSocketEndpoint
             bool isWifiReset = commandType == "resetWifi";
             bool isClassChange = commandType == "setClass";
             bool isDeviceNameChange = commandType == "setDeviceName";
-            if (!isScan && !isScheduleScan && !isTagScan && !isMappingConfirm && !isMappingDelete && !isWifiReset && !isClassChange && !isDeviceNameChange)
+            bool isScanDurationChange = commandType == "setScanDuration";
+            if (!isScan && !isScheduleScan && !isTagScan && !isMappingConfirm && !isMappingDelete && !isWifiReset && !isClassChange && !isDeviceNameChange && !isScanDurationChange)
             {
                 await SendUnsupportedCommandAsync(browser, cancellationToken);
                 return;
             }
 
             int subjectId = 0;
+            int scanDurationSeconds = 0;
             string rfidTag = string.Empty;
             string className = string.Empty;
             string deviceName = string.Empty;
@@ -293,6 +315,19 @@ public static class DeviceWebSocketEndpoint
                     }), cancellationToken);
                     return;
                 }
+            }
+            if (isScanDurationChange
+                && (!root.TryGetProperty("seconds", out JsonElement durationElement)
+                    || !durationElement.TryGetInt32(out scanDurationSeconds)
+                    || scanDurationSeconds < MinScanDurationSeconds
+                    || scanDurationSeconds > MaxScanDurationSeconds))
+            {
+                await browser.SendTextAsync(JsonSerializer.Serialize(new
+                {
+                    type = "error",
+                    message = "Длительность сканирования должна быть от 3 до 20 секунд."
+                }), cancellationToken);
+                return;
             }
             if ((isTagScan || isMappingConfirm || isMappingDelete)
                 && (!root.TryGetProperty("subjectId", out JsonElement subjectIdElement)
@@ -368,6 +403,7 @@ public static class DeviceWebSocketEndpoint
                 "resetWifi" => JsonSerializer.Serialize(new { type = "resetWifi" }),
                 "setClass" => JsonSerializer.Serialize(new { type = "setClass", className }, DeviceCommandJsonOptions),
                 "setDeviceName" => JsonSerializer.Serialize(new { type = "setDeviceName", name = deviceName }, DeviceCommandJsonOptions),
+                "setScanDuration" => JsonSerializer.Serialize(new { type = "setScanDuration", seconds = scanDurationSeconds }),
                 _ => throw new InvalidOperationException("Unsupported command.")
             };
             await device.SendTextAsync(command, cancellationToken);
@@ -400,6 +436,10 @@ public static class DeviceWebSocketEndpoint
             {
                 await browser.SendTextAsync(JsonSerializer.Serialize(new { type = "deviceNameQueued" }), cancellationToken);
             }
+            else if (isScanDurationChange)
+            {
+                await browser.SendTextAsync(JsonSerializer.Serialize(new { type = "scanDurationQueued", seconds = scanDurationSeconds }), cancellationToken);
+            }
             else
             {
                 await browser.SendTextAsync(JsonSerializer.Serialize(new { type = "tagMappingDeleteQueued", subjectId }), cancellationToken);
@@ -409,7 +449,9 @@ public static class DeviceWebSocketEndpoint
                 ? "[WS] Class change routed to " + mac + ": " + (className.Length == 0 ? "not set" : className) + "."
                 : isDeviceNameChange
                     ? "[WS] Device name change routed to " + mac + ": " + (deviceName.Length == 0 ? "not set" : deviceName) + "."
-                    : "[WS] " + commandType + " routed to " + mac + " for subject " + subjectId + ".");
+                    : isScanDurationChange
+                        ? "[WS] Scan duration change routed to " + mac + ": " + scanDurationSeconds + " s."
+                        : "[WS] " + commandType + " routed to " + mac + " for subject " + subjectId + ".");
         }
         catch (JsonException)
         {
@@ -577,6 +619,31 @@ public static class DeviceWebSocketEndpoint
 
             deviceName = nameElement.GetString() ?? string.Empty;
             return deviceName.Length <= MaxDeviceNameLength;
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+    }
+
+    private static bool TryReadScanDuration(string message, out int seconds)
+    {
+        seconds = 0;
+        try
+        {
+            using JsonDocument document = JsonDocument.Parse(message);
+            JsonElement root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object
+                || !root.TryGetProperty("type", out JsonElement typeElement)
+                || typeElement.ValueKind != JsonValueKind.String
+                || typeElement.GetString() != "scanDuration"
+                || !root.TryGetProperty("seconds", out JsonElement secondsElement)
+                || !secondsElement.TryGetInt32(out seconds))
+            {
+                return false;
+            }
+
+            return seconds >= MinScanDurationSeconds && seconds <= MaxScanDurationSeconds;
         }
         catch (JsonException)
         {
@@ -779,6 +846,7 @@ public static class DeviceWebSocketEndpoint
     private sealed record DeviceMappingSnapshot(string Token, string Message);
     private sealed record DeviceClassSnapshot(string Token, string ClassName);
     private sealed record DeviceNameSnapshot(string Token, string Name);
+    private sealed record DeviceScanDurationSnapshot(string Token, int Seconds);
 
     private sealed class Peer
     {
