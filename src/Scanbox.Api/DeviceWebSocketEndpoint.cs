@@ -15,11 +15,7 @@ public static class DeviceWebSocketEndpoint
 {
     private static readonly ConcurrentDictionary<string, Peer> Devices = new();
     private static readonly ConcurrentDictionary<string, ConcurrentDictionary<Guid, Peer>> Browsers = new();
-    private static readonly ConcurrentDictionary<string, DeviceMappingSnapshot> DeviceMappings = new();
-    private static readonly ConcurrentDictionary<string, DeviceClassSnapshot> DeviceClasses = new();
-    private static readonly ConcurrentDictionary<string, DeviceNameSnapshot> DeviceNames = new();
-    // The scan duration is owned by the device; this is only an in-memory relay cache.
-    private static readonly ConcurrentDictionary<string, DeviceScanDurationSnapshot> DeviceScanDurations = new();
+    private static readonly ConcurrentDictionary<string, TagScanCandidate> TagScanCandidates = new();
     private static readonly ConcurrentDictionary<string, FailureWindow> PairingFailures = new();
     private static readonly JsonSerializerOptions DeviceCommandJsonOptions = new()
     {
@@ -60,6 +56,7 @@ public static class DeviceWebSocketEndpoint
         var peer = new Peer(socket, token);
         CancellationToken cancellationToken = context.RequestAborted;
         IDeviceStateRepository deviceStateRepository = context.RequestServices.GetRequiredService<IDeviceStateRepository>();
+        ISchoolDataStore schoolData = context.RequestServices.GetRequiredService<ISchoolDataStore>();
 
         if (role == "device")
         {
@@ -91,7 +88,6 @@ public static class DeviceWebSocketEndpoint
                 type = "deviceStatus",
                 online
             }), cancellationToken);
-            var schoolData = context.RequestServices.GetRequiredService<ISchoolDataStore>();
             var subjects = schoolData.Subjects;
             await peer.SendTextAsync(JsonSerializer.Serialize(new
             {
@@ -105,52 +101,15 @@ public static class DeviceWebSocketEndpoint
             }), cancellationToken);
             DeviceState? storedDevice = await LoadDeviceStateAsync(deviceStateRepository, mac, cancellationToken);
             bool storedTokenMatches = storedDevice is not null && TokensMatch(storedDevice.PairingCode, token);
-            // The live device token is authoritative; the DB token is used while the device is offline.
-            bool tokenMatchesDevice = hasLiveDevice
-                ? TokensMatch(device!.Token, token)
-                : storedTokenMatches;
-            string className = string.Empty;
-            if (tokenMatchesDevice)
-            {
-                if (DeviceClasses.TryGetValue(mac, out DeviceClassSnapshot? classSnapshot)
-                    && classSnapshot is not null && TokensMatch(classSnapshot.Token, token))
-                {
-                    className = classSnapshot.ClassName;
-                }
-                else if (storedTokenMatches)
-                {
-                    className = storedDevice!.ClassName;
-                }
-            }
+            string className = storedTokenMatches ? storedDevice!.ClassName : string.Empty;
+            string deviceName = storedTokenMatches ? storedDevice!.DeviceName : string.Empty;
+            int scanDuration = storedTokenMatches ? storedDevice!.ScanDurationSeconds : DefaultScanDurationSeconds;
 
             await peer.SendTextAsync(JsonSerializer.Serialize(new { type = "deviceClass", className }), cancellationToken);
-            string deviceName = string.Empty;
-            if (tokenMatchesDevice
-                && DeviceNames.TryGetValue(mac, out DeviceNameSnapshot? nameSnapshot)
-                && nameSnapshot is not null && TokensMatch(nameSnapshot.Token, token))
-            {
-                deviceName = nameSnapshot.Name;
-            }
-
             await peer.SendTextAsync(JsonSerializer.Serialize(new { type = "deviceName", name = deviceName }), cancellationToken);
-            int scanDuration = DefaultScanDurationSeconds;
-            if (tokenMatchesDevice
-                && DeviceScanDurations.TryGetValue(mac, out DeviceScanDurationSnapshot? durationSnapshot)
-                && durationSnapshot is not null
-                && TokensMatch(durationSnapshot.Token, token))
-            {
-                scanDuration = durationSnapshot.Seconds;
-            }
-
             await peer.SendTextAsync(JsonSerializer.Serialize(new { type = "scanDuration", seconds = scanDuration }), cancellationToken);
             await SendClassScheduleAsync(peer, schoolData, className, cancellationToken);
-            if (tokenMatchesDevice
-                && DeviceMappings.TryGetValue(mac, out DeviceMappingSnapshot? snapshot)
-                && snapshot is not null && TokensMatch(snapshot.Token, token))
-            {
-                await peer.SendTextAsync(snapshot.Message, cancellationToken);
-            }
-            else if (tokenMatchesDevice && storedTokenMatches)
+            if (storedTokenMatches)
             {
                 await peer.SendTextAsync(BuildTagMappingsMessage(storedDevice!.TagMappings), cancellationToken);
             }
@@ -166,50 +125,33 @@ public static class DeviceWebSocketEndpoint
                 if (role == "device")
                 {
                     Console.WriteLine("[WS] Device " + mac + " sent: " + message);
-                    List<RfidTagMapping>? tagMappings = null;
-                    if (TryReadTagMappings(message, out List<RfidTagMapping> parsedMappings))
+                    if (TryReadTagScanResult(message, out int scanSubjectId, out bool scanSucceeded, out string scannedRfidTag))
                     {
-                        DeviceMappings[mac] = new DeviceMappingSnapshot(token, message);
-                        tagMappings = parsedMappings;
+                        if (scanSucceeded && scanSubjectId > 0 && scannedRfidTag.Length > 0)
+                        {
+                            TagScanCandidates[mac] = new TagScanCandidate(token, scanSubjectId, scannedRfidTag);
+                        }
+                        else
+                        {
+                            TagScanCandidates.TryRemove(mac, out _);
+                        }
                     }
-                    bool hasDeviceClass = TryReadDeviceClass(message, out string deviceClass);
-                    if (hasDeviceClass)
+
+                    if (!IsRetiredDeviceMessage(message))
                     {
-                        DeviceClasses[mac] = new DeviceClassSnapshot(token, deviceClass);
-                    }
-                    bool hasDeviceName = TryReadDeviceName(message, out string deviceName);
-                    if (hasDeviceName)
-                    {
-                        DeviceNames[mac] = new DeviceNameSnapshot(token, deviceName);
-                    }
-                    bool hasScanDuration = TryReadScanDuration(message, out int scanDuration);
-                    if (hasScanDuration)
-                    {
-                        DeviceScanDurations[mac] = new DeviceScanDurationSnapshot(token, scanDuration);
-                    }
-                    await BroadcastToBrowsersAsync(mac, token, message, cancellationToken);
-                    if (tagMappings is not null)
-                    {
-                        await PersistAsync(
-                            () => deviceStateRepository.SaveTagMappingsAsync(mac, token, tagMappings, cancellationToken),
-                            "save tag mappings",
-                            mac,
-                            cancellationToken);
-                    }
-                    if (hasDeviceClass)
-                    {
-                        await PersistAsync(
-                            () => deviceStateRepository.SaveClassNameAsync(mac, token, deviceClass, cancellationToken),
-                            "save device class",
-                            mac,
-                            cancellationToken);
-                        var schoolData = context.RequestServices.GetRequiredService<ISchoolDataStore>();
-                        await SendClassScheduleToBrowsersAsync(mac, token, schoolData, deviceClass, cancellationToken);
+                        await BroadcastToBrowsersAsync(mac, token, message, cancellationToken);
                     }
                 }
                 else
                 {
-                    await HandleBrowserMessageAsync(mac, token, peer, message, cancellationToken);
+                    await HandleBrowserMessageAsync(
+                        mac,
+                        token,
+                        peer,
+                        message,
+                        deviceStateRepository,
+                        schoolData,
+                        cancellationToken);
                 }
             }
         }
@@ -227,6 +169,7 @@ public static class DeviceWebSocketEndpoint
                 if (((ICollection<KeyValuePair<string, Peer>>)Devices).Remove(new KeyValuePair<string, Peer>(mac, peer)))
                 {
                     Console.WriteLine("[WS] Device disconnected: " + mac);
+                    TagScanCandidates.TryRemove(mac, out _);
                     await SendDeviceStatusToBrowsersAsync(mac, token, false, CancellationToken.None);
                 }
             }
@@ -245,7 +188,14 @@ public static class DeviceWebSocketEndpoint
         }
     }
 
-    private static async Task HandleBrowserMessageAsync(string mac, string token, Peer browser, string message, CancellationToken cancellationToken)
+    private static async Task HandleBrowserMessageAsync(
+        string mac,
+        string token,
+        Peer browser,
+        string message,
+        IDeviceStateRepository deviceStateRepository,
+        ISchoolDataStore schoolData,
+        CancellationToken cancellationToken)
     {
         try
         {
@@ -360,16 +310,6 @@ public static class DeviceWebSocketEndpoint
                 ? id.GetString() ?? Guid.NewGuid().ToString("N")
                 : Guid.NewGuid().ToString("N");
 
-            if (!Devices.TryGetValue(mac, out Peer? device) || device.Socket.State != WebSocketState.Open)
-            {
-                await browser.SendTextAsync(JsonSerializer.Serialize(new
-                {
-                    type = "deviceOffline",
-                    mac
-                }), cancellationToken);
-                return;
-            }
-
             if (IsPairingLocked(mac))
             {
                 await browser.SendTextAsync(JsonSerializer.Serialize(new
@@ -380,7 +320,12 @@ public static class DeviceWebSocketEndpoint
                 return;
             }
 
-            if (!TokensMatch(device.Token, token))
+            bool hasLiveDevice = Devices.TryGetValue(mac, out Peer? device)
+                && device.Socket.State == WebSocketState.Open;
+            bool liveTokenMatches = hasLiveDevice && TokensMatch(device!.Token, token);
+            DeviceState? storedDevice = await LoadDeviceStateAsync(deviceStateRepository, mac, cancellationToken);
+            bool storedTokenMatches = storedDevice is not null && TokensMatch(storedDevice.PairingCode, token);
+            if (!liveTokenMatches && !storedTokenMatches)
             {
                 RecordPairingFailure(mac);
                 await browser.SendTextAsync(JsonSerializer.Serialize(new
@@ -393,20 +338,221 @@ public static class DeviceWebSocketEndpoint
 
             ClearPairingFailures(mac);
 
+            if (isClassChange)
+            {
+                try
+                {
+                    await deviceStateRepository.SaveClassNameAsync(mac, token, className, cancellationToken);
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine("[DB] Failed to save device class for " + mac + ": " + ex.Message);
+                    await browser.SendTextAsync(JsonSerializer.Serialize(new
+                    {
+                        type = "deviceClassUpdateFailed",
+                        message = "Не удалось сохранить класс в базе данных."
+                    }), cancellationToken);
+                    return;
+                }
+
+                await BroadcastToBrowsersAsync(
+                    mac,
+                    token,
+                    JsonSerializer.Serialize(new { type = "deviceClass", className, updated = true }, DeviceCommandJsonOptions),
+                    cancellationToken);
+                await SendClassScheduleToBrowsersAsync(mac, token, schoolData, className, cancellationToken);
+                Console.WriteLine("[WS] Class saved in DB for " + mac + ": " + (className.Length == 0 ? "not set" : className) + ".");
+                return;
+            }
+
+            if (isDeviceNameChange)
+            {
+                try
+                {
+                    await deviceStateRepository.SaveDeviceNameAsync(mac, token, deviceName, cancellationToken);
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine("[DB] Failed to save device name for " + mac + ": " + ex.Message);
+                    await browser.SendTextAsync(JsonSerializer.Serialize(new
+                    {
+                        type = "deviceNameUpdateFailed",
+                        message = "Не удалось сохранить имя устройства в базе данных."
+                    }), cancellationToken);
+                    return;
+                }
+
+                await BroadcastToBrowsersAsync(
+                    mac,
+                    token,
+                    JsonSerializer.Serialize(new { type = "deviceName", name = deviceName, updated = true }, DeviceCommandJsonOptions),
+                    cancellationToken);
+                Console.WriteLine("[WS] Device name saved in DB for " + mac + ": " + (deviceName.Length == 0 ? "not set" : deviceName) + ".");
+                return;
+            }
+
+            if (isScanDurationChange)
+            {
+                try
+                {
+                    await deviceStateRepository.SaveScanDurationSecondsAsync(mac, token, scanDurationSeconds, cancellationToken);
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine("[DB] Failed to save scan duration for " + mac + ": " + ex.Message);
+                    await browser.SendTextAsync(JsonSerializer.Serialize(new
+                    {
+                        type = "scanDurationUpdateFailed",
+                        message = "Не удалось сохранить длительность сканирования в базе данных."
+                    }), cancellationToken);
+                    return;
+                }
+
+                await BroadcastToBrowsersAsync(
+                    mac,
+                    token,
+                    JsonSerializer.Serialize(new { type = "scanDuration", seconds = scanDurationSeconds, updated = true }),
+                    cancellationToken);
+                Console.WriteLine("[WS] Scan duration saved in DB for " + mac + ": " + scanDurationSeconds + " s.");
+                return;
+            }
+
+            if (isMappingDelete)
+            {
+                bool removed;
+                try
+                {
+                    removed = await deviceStateRepository.DeleteTagMappingAsync(mac, token, subjectId, cancellationToken);
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine("[DB] Failed to delete tag mapping for " + mac + ": " + ex.Message);
+                    await browser.SendTextAsync(JsonSerializer.Serialize(new
+                    {
+                        type = "tagMappingDeleted",
+                        subjectId,
+                        success = false,
+                        message = "Не удалось удалить привязку из базы данных."
+                    }), cancellationToken);
+                    return;
+                }
+
+                await browser.SendTextAsync(JsonSerializer.Serialize(new
+                {
+                    type = "tagMappingDeleted",
+                    subjectId,
+                    success = removed
+                }), cancellationToken);
+                if (removed)
+                {
+                    await SendTagMappingsToBrowsersAsync(mac, token, deviceStateRepository, cancellationToken);
+                }
+                Console.WriteLine("[WS] RFID mapping delete for subject " + subjectId + ": " + (removed ? "removed" : "not found") + ".");
+                return;
+            }
+
+            if (isMappingConfirm)
+            {
+                bool isCandidate = TagScanCandidates.TryGetValue(mac, out TagScanCandidate? candidate)
+                    && candidate is not null
+                    && TokensMatch(candidate.Token, token)
+                    && candidate.SubjectId == subjectId
+                    && string.Equals(candidate.RfidTag, rfidTag, StringComparison.OrdinalIgnoreCase);
+                if (!isCandidate)
+                {
+                    await browser.SendTextAsync(JsonSerializer.Serialize(new
+                    {
+                        type = "tagMappingSaved",
+                        subjectId,
+                        success = false,
+                        message = "Сначала отсканируйте метку."
+                    }), cancellationToken);
+                    return;
+                }
+
+                TagMappingSaveResult result;
+                try
+                {
+                    result = await deviceStateRepository.SaveTagMappingAsync(mac, token, subjectId, rfidTag, cancellationToken);
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine("[DB] Failed to save tag mapping for " + mac + ": " + ex.Message);
+                    await browser.SendTextAsync(JsonSerializer.Serialize(new
+                    {
+                        type = "tagMappingSaved",
+                        subjectId,
+                        success = false,
+                        message = "Не удалось сохранить привязку в базе данных."
+                    }), cancellationToken);
+                    return;
+                }
+
+                TagScanCandidates.TryRemove(mac, out _);
+                if (result.Saved)
+                {
+                    await BroadcastToBrowsersAsync(
+                        mac,
+                        token,
+                        JsonSerializer.Serialize(new { type = "tagMappingSaved", subjectId, success = true }),
+                        cancellationToken);
+                    await SendTagMappingsToBrowsersAsync(mac, token, deviceStateRepository, cancellationToken);
+                }
+                else
+                {
+                    await browser.SendTextAsync(JsonSerializer.Serialize(new
+                    {
+                        type = "tagMappingSaved",
+                        subjectId,
+                        success = false,
+                        reason = "tagAlreadyBound",
+                        existingSubjectId = result.ExistingSubjectId
+                    }), cancellationToken);
+                }
+
+                Console.WriteLine("[WS] RFID mapping save for subject " + subjectId + ": " + (result.Saved ? "saved" : "rejected") + ".");
+                return;
+            }
+
+            if (!hasLiveDevice)
+            {
+                await browser.SendTextAsync(JsonSerializer.Serialize(new
+                {
+                    type = "deviceOffline",
+                    mac
+                }), cancellationToken);
+                return;
+            }
+
+            if (!liveTokenMatches)
+            {
+                RecordPairingFailure(mac);
+                await browser.SendTextAsync(JsonSerializer.Serialize(new
+                {
+                    type = "error",
+                    message = "Код сопряжения не подходит к этому устройству."
+                }), cancellationToken);
+                return;
+            }
+
+            if (isTagScan)
+            {
+                TagScanCandidates.TryRemove(mac, out _);
+            }
+
             string command = commandType switch
             {
                 "scan" => JsonSerializer.Serialize(new { type = "scan", requestId }),
-                "scanSchedule" => JsonSerializer.Serialize(new { type = "scanSchedule" }),
+                "scanSchedule" => JsonSerializer.Serialize(new
+                {
+                    type = "scanSchedule",
+                    seconds = storedTokenMatches ? storedDevice!.ScanDurationSeconds : DefaultScanDurationSeconds
+                }),
                 "scanTag" => JsonSerializer.Serialize(new { type = "scanTag", subjectId }),
-                "confirmTagMapping" => JsonSerializer.Serialize(new { type = "confirmTagMapping", subjectId, rfidTag }),
-                "deleteTagMapping" => JsonSerializer.Serialize(new { type = "deleteTagMapping", subjectId }),
                 "resetWifi" => JsonSerializer.Serialize(new { type = "resetWifi" }),
-                "setClass" => JsonSerializer.Serialize(new { type = "setClass", className }, DeviceCommandJsonOptions),
-                "setDeviceName" => JsonSerializer.Serialize(new { type = "setDeviceName", name = deviceName }, DeviceCommandJsonOptions),
-                "setScanDuration" => JsonSerializer.Serialize(new { type = "setScanDuration", seconds = scanDurationSeconds }),
                 _ => throw new InvalidOperationException("Unsupported command.")
             };
-            await device.SendTextAsync(command, cancellationToken);
+            await device!.SendTextAsync(command, cancellationToken);
 
             if (isScan)
             {
@@ -414,44 +560,22 @@ public static class DeviceWebSocketEndpoint
             }
             else if (isScheduleScan)
             {
-                await browser.SendTextAsync(JsonSerializer.Serialize(new { type = "scheduleScanQueued" }), cancellationToken);
+                await browser.SendTextAsync(JsonSerializer.Serialize(new
+                {
+                    type = "scheduleScanQueued",
+                    seconds = storedTokenMatches ? storedDevice!.ScanDurationSeconds : DefaultScanDurationSeconds
+                }), cancellationToken);
             }
             else if (isTagScan)
             {
                 await browser.SendTextAsync(JsonSerializer.Serialize(new { type = "tagScanQueued", subjectId }), cancellationToken);
             }
-            else if (isMappingConfirm)
-            {
-                await browser.SendTextAsync(JsonSerializer.Serialize(new { type = "tagMappingConfirmQueued", subjectId }), cancellationToken);
-            }
-            else if (isWifiReset)
+            else
             {
                 await browser.SendTextAsync(JsonSerializer.Serialize(new { type = "wifiResetQueued" }), cancellationToken);
             }
-            else if (isClassChange)
-            {
-                await browser.SendTextAsync(JsonSerializer.Serialize(new { type = "deviceClassQueued", className }), cancellationToken);
-            }
-            else if (isDeviceNameChange)
-            {
-                await browser.SendTextAsync(JsonSerializer.Serialize(new { type = "deviceNameQueued" }), cancellationToken);
-            }
-            else if (isScanDurationChange)
-            {
-                await browser.SendTextAsync(JsonSerializer.Serialize(new { type = "scanDurationQueued", seconds = scanDurationSeconds }), cancellationToken);
-            }
-            else
-            {
-                await browser.SendTextAsync(JsonSerializer.Serialize(new { type = "tagMappingDeleteQueued", subjectId }), cancellationToken);
-            }
 
-            Console.WriteLine(isClassChange
-                ? "[WS] Class change routed to " + mac + ": " + (className.Length == 0 ? "not set" : className) + "."
-                : isDeviceNameChange
-                    ? "[WS] Device name change routed to " + mac + ": " + (deviceName.Length == 0 ? "not set" : deviceName) + "."
-                    : isScanDurationChange
-                        ? "[WS] Scan duration change routed to " + mac + ": " + scanDurationSeconds + " s."
-                        : "[WS] " + commandType + " routed to " + mac + " for subject " + subjectId + ".");
+            Console.WriteLine("[WS] " + commandType + " routed to " + mac + " for subject " + subjectId + ".");
         }
         catch (JsonException)
         {
@@ -462,62 +586,13 @@ public static class DeviceWebSocketEndpoint
             }), cancellationToken);
         }
     }
+
     private static Task SendUnsupportedCommandAsync(Peer browser, CancellationToken cancellationToken) =>
         browser.SendTextAsync(JsonSerializer.Serialize(new
         {
             type = "error",
             message = "Unsupported command."
         }), cancellationToken);
-
-    private static bool TryReadTagMappings(string message, out List<RfidTagMapping> mappings)
-    {
-        mappings = [];
-        try
-        {
-            using JsonDocument document = JsonDocument.Parse(message);
-            JsonElement root = document.RootElement;
-            if (root.ValueKind != JsonValueKind.Object
-                || !root.TryGetProperty("type", out JsonElement typeElement)
-                || typeElement.ValueKind != JsonValueKind.String
-                || typeElement.GetString() != "tagMappings"
-                || !root.TryGetProperty("mappings", out JsonElement mappingsElement)
-                || mappingsElement.ValueKind != JsonValueKind.Array)
-            {
-                return false;
-            }
-
-            HashSet<int> subjectIds = [];
-            HashSet<string> tags = [];
-            foreach (JsonElement item in mappingsElement.EnumerateArray())
-            {
-                if (item.ValueKind != JsonValueKind.Object
-                    || !item.TryGetProperty("subjectId", out JsonElement subjectIdElement)
-                    || !subjectIdElement.TryGetInt32(out int subjectId)
-                    || subjectId <= 0
-                    || !item.TryGetProperty("rfidTag", out JsonElement tagElement)
-                    || tagElement.ValueKind != JsonValueKind.String)
-                {
-                    continue;
-                }
-
-                string rfidTag = (tagElement.GetString() ?? string.Empty).ToUpperInvariant();
-                if (!Regex.IsMatch(rfidTag, "^(?:[0-9A-Fa-f]{2}){1,31}$")
-                    || !subjectIds.Add(subjectId)
-                    || !tags.Add(rfidTag))
-                {
-                    continue;
-                }
-
-                mappings.Add(new RfidTagMapping(subjectId, rfidTag));
-            }
-
-            return true;
-        }
-        catch (JsonException)
-        {
-            return false;
-        }
-    }
 
     private static string BuildTagMappingsMessage(IReadOnlyList<RfidTagMapping> mappings)
     {
@@ -530,6 +605,22 @@ public static class DeviceWebSocketEndpoint
                 rfidTag = mapping.RfidTag
             })
         });
+    }
+
+    private static async Task SendTagMappingsToBrowsersAsync(
+        string mac,
+        string token,
+        IDeviceStateRepository deviceStateRepository,
+        CancellationToken cancellationToken)
+    {
+        DeviceState? storedDevice = await LoadDeviceStateAsync(deviceStateRepository, mac, cancellationToken);
+        if (storedDevice is null || !TokensMatch(storedDevice.PairingCode, token)) return;
+
+        await BroadcastToBrowsersAsync(
+            mac,
+            token,
+            BuildTagMappingsMessage(storedDevice.TagMappings),
+            cancellationToken);
     }
 
     private static async Task<DeviceState?> LoadDeviceStateAsync(
@@ -571,38 +662,18 @@ public static class DeviceWebSocketEndpoint
         }
     }
 
-    private static bool TryReadDeviceClass(string message, out string className)
-    {
-        className = string.Empty;
-        try
-        {
-            using JsonDocument document = JsonDocument.Parse(message);
-            JsonElement root = document.RootElement;
-            if (root.ValueKind != JsonValueKind.Object
-                || !root.TryGetProperty("type", out JsonElement typeElement)
-                || typeElement.ValueKind != JsonValueKind.String
-                || typeElement.GetString() != "deviceClass"
-                || !root.TryGetProperty("className", out JsonElement classElement)
-                || classElement.ValueKind != JsonValueKind.String)
-            {
-                return false;
-            }
-
-            className = classElement.GetString() ?? string.Empty;
-            return IsValidSchoolClass(className);
-        }
-        catch (JsonException)
-        {
-            return false;
-        }
-    }
-
     private static bool IsValidSchoolClass(string className) =>
         className.Length == 0 || className is "8А" or "8Б" or "8В";
 
-    private static bool TryReadDeviceName(string message, out string deviceName)
+    private static bool TryReadTagScanResult(
+        string message,
+        out int subjectId,
+        out bool success,
+        out string rfidTag)
     {
-        deviceName = string.Empty;
+        subjectId = 0;
+        success = false;
+        rfidTag = string.Empty;
         try
         {
             using JsonDocument document = JsonDocument.Parse(message);
@@ -610,15 +681,28 @@ public static class DeviceWebSocketEndpoint
             if (root.ValueKind != JsonValueKind.Object
                 || !root.TryGetProperty("type", out JsonElement typeElement)
                 || typeElement.ValueKind != JsonValueKind.String
-                || typeElement.GetString() != "deviceName"
-                || !root.TryGetProperty("name", out JsonElement nameElement)
-                || nameElement.ValueKind != JsonValueKind.String)
+                || typeElement.GetString() != "tagScanResult"
+                || !root.TryGetProperty("subjectId", out JsonElement subjectIdElement)
+                || !subjectIdElement.TryGetInt32(out subjectId)
+                || subjectId <= 0)
             {
                 return false;
             }
 
-            deviceName = nameElement.GetString() ?? string.Empty;
-            return deviceName.Length <= MaxDeviceNameLength;
+            if (root.TryGetProperty("success", out JsonElement successElement)
+                && successElement.ValueKind == JsonValueKind.True
+                && root.TryGetProperty("rfidTag", out JsonElement tagElement)
+                && tagElement.ValueKind == JsonValueKind.String)
+            {
+                string tag = (tagElement.GetString() ?? string.Empty).ToUpperInvariant();
+                if (Regex.IsMatch(tag, "^(?:[0-9A-F]{2}){1,31}$"))
+                {
+                    rfidTag = tag;
+                    success = true;
+                }
+            }
+
+            return true;
         }
         catch (JsonException)
         {
@@ -626,24 +710,20 @@ public static class DeviceWebSocketEndpoint
         }
     }
 
-    private static bool TryReadScanDuration(string message, out int seconds)
+    private static bool IsRetiredDeviceMessage(string message)
     {
-        seconds = 0;
         try
         {
             using JsonDocument document = JsonDocument.Parse(message);
             JsonElement root = document.RootElement;
             if (root.ValueKind != JsonValueKind.Object
                 || !root.TryGetProperty("type", out JsonElement typeElement)
-                || typeElement.ValueKind != JsonValueKind.String
-                || typeElement.GetString() != "scanDuration"
-                || !root.TryGetProperty("seconds", out JsonElement secondsElement)
-                || !secondsElement.TryGetInt32(out seconds))
+                || typeElement.ValueKind != JsonValueKind.String)
             {
                 return false;
             }
 
-            return seconds >= MinScanDurationSeconds && seconds <= MaxScanDurationSeconds;
+            return typeElement.GetString() is "tagMappings" or "deviceClass" or "deviceName" or "scanDuration";
         }
         catch (JsonException)
         {
@@ -843,10 +923,7 @@ public static class DeviceWebSocketEndpoint
         }
     }
 
-    private sealed record DeviceMappingSnapshot(string Token, string Message);
-    private sealed record DeviceClassSnapshot(string Token, string ClassName);
-    private sealed record DeviceNameSnapshot(string Token, string Name);
-    private sealed record DeviceScanDurationSnapshot(string Token, int Seconds);
+    private sealed record TagScanCandidate(string Token, int SubjectId, string RfidTag);
 
     private sealed class Peer
     {

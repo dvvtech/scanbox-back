@@ -28,6 +28,13 @@ public sealed class DeviceEntityConfiguration : IEntityTypeConfiguration<DeviceE
             .HasMaxLength(5)
             .IsRequired();
 
+        builder.Property(x => x.DeviceName)
+            .HasMaxLength(40);
+
+        builder.Property(x => x.ScanDurationSeconds)
+            .IsRequired()
+            .HasDefaultValue(5);
+
         builder.Property(x => x.ClassName)
             .HasMaxLength(16);
 
