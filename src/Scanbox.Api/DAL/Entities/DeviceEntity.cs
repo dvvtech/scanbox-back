@@ -2,13 +2,15 @@ namespace Scanbox.Api.DAL.Entities;
 
 public sealed class DeviceEntity
 {
+    public const string DefaultDeviceName = "ScanBox";
+
     public Guid Id { get; set; }
 
     public string MacAddress { get; set; } = string.Empty;
 
     public string PairingCode { get; set; } = string.Empty;
 
-    public string? DeviceName { get; set; }
+    public string? DeviceName { get; set; } = DefaultDeviceName;
 
     public int ScanDurationSeconds { get; set; } = 5;
 

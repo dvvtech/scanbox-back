@@ -15,7 +15,7 @@ public sealed class DeviceStateRepository(IDbContextFactory<ScanboxDbContext> co
             .Select(device => new DeviceState(
                 device.MacAddress,
                 device.PairingCode,
-                device.DeviceName ?? string.Empty,
+                device.DeviceName ?? DeviceEntity.DefaultDeviceName,
                 device.ClassName ?? string.Empty,
                 device.ScanDurationSeconds,
                 device.TagMappings
@@ -62,7 +62,7 @@ public sealed class DeviceStateRepository(IDbContextFactory<ScanboxDbContext> co
         DeviceEntity device = await GetOrCreateDeviceAsync(db, macAddress, pairingCode, now, cancellationToken);
 
         string trimmedName = deviceName.Trim();
-        device.DeviceName = trimmedName.Length == 0 ? null : trimmedName;
+        device.DeviceName = trimmedName.Length == 0 ? DeviceEntity.DefaultDeviceName : trimmedName;
 
         await db.SaveChangesAsync(cancellationToken);
     }
@@ -164,6 +164,7 @@ public sealed class DeviceStateRepository(IDbContextFactory<ScanboxDbContext> co
                 Id = Guid.NewGuid(),
                 MacAddress = macAddress,
                 PairingCode = pairingCode,
+                DeviceName = DeviceEntity.DefaultDeviceName,
                 CreatedAtUtc = now,
                 UpdatedAtUtc = now
             };
@@ -176,7 +177,7 @@ public sealed class DeviceStateRepository(IDbContextFactory<ScanboxDbContext> co
         if (!string.Equals(device.PairingCode, pairingCode, StringComparison.Ordinal))
         {
             device.PairingCode = pairingCode;
-            device.DeviceName = null;
+            device.DeviceName = DeviceEntity.DefaultDeviceName;
             device.ScanDurationSeconds = 5;
             device.ClassName = null;
 

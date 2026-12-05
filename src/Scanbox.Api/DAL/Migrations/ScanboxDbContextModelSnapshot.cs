@@ -16,7 +16,7 @@ partial class ScanboxDbContextModelSnapshot : ModelSnapshot
     // If you encounter a merge conflict in the line below, it means you need to
     // discard one of the migration branches and recreate its migrations on top of
     // the other branch. See https://aka.ms/efcore-docs-migrations-conflicts for more info.
-    public override string LastMigrationId => "20261205112717_AddDeviceProfileSettings";
+    public override string LastMigrationId => "20261205114731_DefaultDeviceName";
 
     protected override void BuildModel(ModelBuilder modelBuilder)
     {
@@ -40,8 +40,10 @@ partial class ScanboxDbContextModelSnapshot : ModelSnapshot
                     .HasColumnType("timestamp with time zone");
 
                 b.Property<string>("DeviceName")
+                    .ValueGeneratedOnAdd()
                     .HasMaxLength(40)
-                    .HasColumnType("character varying(40)");
+                    .HasColumnType("character varying(40)")
+                    .HasDefaultValue("ScanBox");
 
                 b.Property<DateTimeOffset?>("LastSeenAtUtc")
                     .HasColumnType("timestamp with time zone");
